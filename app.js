@@ -23,7 +23,27 @@ function prompts(p){
 }
 function httpURL(v){const u=new URL(/^https?:\/\//i.test(v)?v:'https://'+v); if(!['https:','http:'].includes(u.protocol)||!u.hostname.includes('.')||u.username||u.password||/\s/.test(v))throw Error('Indirizzo non valido');return u;}
 function host(v){return httpURL(v).hostname.toLowerCase().replace(/^www\./,'');}
-function isDomain(link,domain){try{const h=host(link);return h===domain||h.endsWith('.'+domain);}catch{return false;}}
+function siteScope(v){const u=httpURL(v);return host(v)+u.pathname.replace(/\/+$/,'');}
+function isDomain(link,scope){
+  try{
+    const u=httpURL(link), target=httpURL(scope), h=host(link), base=host(scope);
+    const path=target.pathname.replace(/\/+$/,''), got=u.pathname.replace(/\/+$/,'');
+    if(!path)return h===base||h.endsWith('.'+base);
+    return h===base&&(got===path||got.startsWith(path+'/'));
+  }catch{return false;}
+}
+const valid = r=>r.version===2&&r.web==='yes';
+function compareRuns(records){
+  const groups=new Map();
+  for(const r of records.filter(valid)){
+    const k=JSON.stringify([r.engine,r.prompt,r.model.toLowerCase().trim()]);
+    if(!groups.has(k))groups.set(k,{before:[],after:[]});
+    groups.get(k)[r.phase]?.push(r);
+  }
+  const pairs=[...groups.values()].filter(g=>g.before.length&&g.before.length===g.after.length);
+  const a=pairs.flatMap(g=>g.before),b=pairs.flatMap(g=>g.after);
+  return {before:summary(a),after:summary(b),groups:pairs.length,unpaired:[...groups.values()].flatMap(g=>[...g.before,...g.after]).length-a.length-b.length,unknownModel:a.filter(r=>!r.model).length};
+}
 function analyze(answer,domain,brand){
   const norm=s=>s.toLocaleLowerCase('it').normalize('NFD').replace(/\p{M}/gu,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
   const links=[...new Set((answer.match(/https?:\/\/[^\s<>"'\])}]+/gi)||[]).map(x=>x.replace(/[.,;:!?]+$/,'')))];
@@ -31,17 +51,17 @@ function analyze(answer,domain,brand){
 }
 function summary(records,engine){
   const logs=records.filter(r=>!engine||r.engine===engine);
-  const completed=logs.filter(r=>r.web==='yes');
+  const completed=logs.filter(valid);
   return {total:completed.length,named:completed.filter(r=>r.named).length,cited:completed.filter(r=>r.cited).length,
     covered:new Set(completed.map(r=>r.engine+':'+r.query)).size,excluded:logs.length-completed.length};
 }
-if(typeof module!=='undefined') module.exports={prompts,host,isDomain,analyze,summary};
+if(typeof module!=='undefined') module.exports={prompts,host,siteScope,isDomain,analyze,summary,compareRuns};
 if(typeof document!=='undefined') boot();
 function boot(){
   const $=id=>document.getElementById(id);
   const pf=$('profile'),rf=$('record'), key='visibilitaGeo.v1';
   const empty=()=>({profile:null,records:[]});
-  let state=empty(), latestDetect='';
+  let state=empty();
   try{const parsed=JSON.parse(localStorage.getItem(key));if(parsed?.profile&&Array.isArray(parsed.records))state=parsed;}catch{}
   const save=()=>{try{localStorage.setItem(key,JSON.stringify(state));return true;}catch{return false;}};
   const line=(tag,text,klass)=>{const n=document.createElement(tag);if(text)n.textContent=text;if(klass)n.className=klass;return n;};
@@ -50,7 +70,13 @@ function boot(){
   const copy=async value=>{try{await navigator.clipboard.writeText(value);return true;}catch{return false;}};
   const records=()=>state.records.filter(r=>r.profileKey===JSON.stringify(state.profile));
   function redraw(){
-    const total=summary(records()), grid=$('summary');grid.replaceChildren();
+    const tests=records(), total=summary(tests), grid=$('summary');grid.replaceChildren();
+    const before=summary(tests.filter(r=>r.phase==='before')),after=summary(tests.filter(r=>r.phase==='after')),cmp=compareRuns(tests);
+    $('comparison').textContent='Prima: '+before.total+' prove valide · Dopo: '+after.total+' prove valide. '+(cmp.groups
+      ? 'Confronto a parità di domanda, chatbot, modello dichiarato e ripetizioni: citazioni '+cmp.before.cited+'/'+cmp.before.total+' → '+cmp.after.cited+'/'+cmp.after.total+'; menzioni '+cmp.before.named+'/'+cmp.before.total+' → '+cmp.after.named+'/'+cmp.after.total+'.'+(cmp.unknownModel?' Alcune coppie non riportano il modello.':'')
+      : 'Non ci sono ancora gruppi confrontabili.')+(cmp.unpaired?' Prove non abbinate: '+cmp.unpaired+'.':'');
+    const legacy=tests.filter(r=>r.version!==2).length;
+    $('legacy').textContent=legacy?legacy+' prove della prima beta conservate nel registro e nell’export, ma escluse dai nuovi conteggi.':'';
     $('totals').textContent=total.total?('Menzioni: '+total.named+'/'+total.total+' · Citazioni: '+total.cited+'/'+total.total+' · Copertura: '+total.covered+'/15 coppie domanda–chatbot · Esclusi: '+total.excluded):'Nessun test valido registrato · Copertura 0/15. I test mancanti o esclusi non valgono zero.';
     for(const [k,e] of Object.entries(engines)){
       const s=summary(records(),k), b=line('div','','metric');
@@ -60,7 +86,7 @@ function boot(){
     const log=$('log');log.replaceChildren();
     if(records().length)log.append(line('h4','Prove registrate'));
     records().slice().reverse().forEach(r=>{
-      const row=line('div','','log-row'), desc=line('span',new Date(r.date).toLocaleString('it-IT')+' · '+engines[r.engine].name+' · D'+(Number(r.query)+1)+' · '+(r.web!=='yes'?'Esclusa':r.named&&r.cited?'Menzione e fonte':r.named?'Menzione':r.cited?'Solo fonte':'Non rilevato'));
+      const row=line('div','','log-row'), desc=line('span',new Date(r.date).toLocaleString('it-IT')+' · '+engines[r.engine].name+' · D'+(Number(r.query)+1)+' · '+(r.version!==2?'Storico beta':!valid(r)?'Esclusa':(r.phase==='after'?'Dopo · ':'Prima · ')+(r.named&&r.cited?'Menzione e fonte':r.named?'Menzione':r.cited?'Solo fonte':'Non rilevato')));
       if(r.proof&&r.cited){const a=line('a',' Fonte');a.href=r.proof;a.rel='noopener noreferrer';a.target='_blank';desc.append(a);}
       const del=line('button','Rimuovi','outline');del.type='button';del.addEventListener('click',()=>{state.records=state.records.filter(x=>x.id!==r.id);save();redraw();});
       row.append(desc,del);log.append(row);
@@ -81,33 +107,31 @@ function boot(){
   if(state.profile){fields.forEach(k=>pf.elements[k].value=state.profile[k]||'');show();}
   pf.addEventListener('submit',e=>{
     e.preventDefault();const p=Object.fromEntries(fields.map(k=>[k,pf.elements[k].value.trim()]));
-    try{if(fields.some(k=>!p[k]))throw Error();p.domain=host(p.domain);}catch{$('form-msg').textContent='Completa i campi e inserisci un dominio valido.';return;}
+    try{if(fields.some(k=>!p[k]))throw Error();p.domain=siteScope(p.domain);}catch{$('form-msg').textContent='Completa i campi e inserisci un dominio valido.';return;}
     if(analyze([p.profession,p.area,p.client,p.need].join(' '),p.domain,p.brand).hint||[p.profession,p.area,p.client,p.need].some(s=>s.toLowerCase().includes(p.domain))){
       $('form-msg').textContent='Togli nome e dominio dai campi descrittivi: il test deve partire da una domanda senza marchio.';return;
     }
-    state.profile=p;rf.reset();latestDetect='';$('detected').textContent='';$('record-msg').textContent='';
+    state.profile=p;rf.reset();$('detected').textContent='';$('record-msg').textContent='';
     $('form-msg').textContent=save()?'Domande pronte.':'Domande pronte; salvataggio locale non disponibile.';
     show();$('questions-title').scrollIntoView({block:'start'});
   });
   $('copyCurrent').addEventListener('click',async()=>{$('engineNote').textContent=await copy(prompts(state.profile)[Number(rf.elements.query.value)].text)?'Domanda copiata.':'Seleziona e copia il testo dalla sezione delle domande.';});
   $('detect').addEventListener('click',()=>{
     const r=analyze(rf.elements.answer.value,state.profile.domain,state.profile.brand);
-    latestDetect=r.links[0]||'';
-    $('detected').textContent=(r.hint?'Nome trovato nel testo.':'Nome non trovato con corrispondenza esatta.')+' '+(r.links.length?'Link al dominio trovato: '+latestDetect:'Nessun link al dominio rilevato.')+' Controlla fonti e omonimie prima di confermare.';
-    if(latestDetect&&!rf.elements.proof.value)rf.elements.proof.value=latestDetect;
+    $('detected').textContent=(r.hint?'Nome trovato nel testo.':'Nome non trovato con corrispondenza esatta.')+' Controlla eventuali omonimie. I link nel testo non vengono conteggiati come fonti.';
   });
   rf.addEventListener('submit',e=>{
     e.preventDefault();const f=rf.elements, msg=$('record-msg');
     const named=f.web.value==='yes'&&f.named.checked, cited=f.web.value==='yes'&&f.cited.checked;
     if(f.web.value==='yes'&&!f.answer.value.trim()){msg.textContent='Incolla la risposta prima di salvare un test valido.';return;}
-    let proof='';if(cited){try{proof=httpURL(f.proof.value.trim()).href;if(!isDomain(proof,state.profile.domain))throw Error();}catch{msg.textContent='Inserisci un URL della fonte sul dominio misurato.';return;}}
+    let proof='';if(cited){try{if(!/^https?:\/\//i.test(f.proof.value.trim()))throw Error();proof=httpURL(f.proof.value.trim()).href;if(!isDomain(proof,state.profile.domain))throw Error();}catch{msg.textContent='Inserisci un URL della fonte sul dominio misurato.';return;}}
     const q=Number(f.query.value);
-    state.records.push({id:(globalThis.crypto?.randomUUID?.()||Date.now()+':'+Math.random()),profileKey:JSON.stringify(state.profile),date:new Date().toISOString(),engine:f.engine.value,query:q,prompt:prompts(state.profile)[q].text,model:f.model.value.trim(),web:f.web.value,answer:f.answer.value.trim(),named,cited,proof});
-    const ok=save();f.answer.value='';f.proof.value='';f.named.checked=false;f.cited.checked=false;$('detected').textContent='';msg.textContent=ok?'Prova salvata.':'Prova registrata per questa sessione; salvataggio non disponibile.';redraw();
+    state.records.push({version:2,phase:f.phase.value,id:(globalThis.crypto?.randomUUID?.()||Date.now()+':'+Math.random()),profileKey:JSON.stringify(state.profile),date:new Date().toISOString(),engine:f.engine.value,query:q,prompt:prompts(state.profile)[q].text,model:f.model.value.trim(),web:f.web.value,answer:f.answer.value.trim(),named,cited,proof});
+    const ok=save();f.answer.value='';f.proof.value='';f.web.value='unknown';f.named.checked=false;f.cited.checked=false;$('detected').textContent='';msg.textContent=ok?'Prova salvata.':'Prova registrata per questa sessione; salvataggio non disponibile.';redraw();
   });
   $('export').addEventListener('click',()=>{
     const data=records().map(({profileKey,...r})=>r);
-    const b=new Blob([JSON.stringify({profilo:state.profile,riepilogo:summary(data),prove:data},null,2)],{type:'application/json'});
+    const b=new Blob([JSON.stringify({profilo:state.profile,versione:2,riepilogo:summary(data),confronto:compareRuns(data),prove:data},null,2)],{type:'application/json'});
     const url=URL.createObjectURL(b),a=line('a');a.href=url;a.download='report-visibilita-geo.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),500);
   });
 }
