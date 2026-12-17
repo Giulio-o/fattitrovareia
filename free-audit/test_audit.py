@@ -4,7 +4,7 @@ from threading import Thread
 import json
 import unittest
 
-from audit import ScanError, diagnose, page_url, public_ipv4
+from audit import ScanError, diagnose, page_url, public_ipv4, request_headers
 from server import Server, handler
 
 GOOD='<html><head><title>Consulenza per imprese</title></head><body><h1>Fiscalità delle Srl</h1></body></html>'
@@ -14,6 +14,8 @@ def fixture(url):
     return url,Message(),GOOD.replace('<title>Consulenza per imprese</title>','<title>Home</title>'),200
 
 class AuditTests(unittest.TestCase):
+    def test_standard_https_authority_omits_default_port(self):
+        self.assertEqual(request_headers('esempio.it')['Host'],'esempio.it')
     def test_normalizes_and_limits_input(self):
         self.assertEqual(page_url('Esempio.it/servizi'),URL)
         for value in (None,'file:///page','https://esempio.it:8443/','https://esempio.it/?ref=10',

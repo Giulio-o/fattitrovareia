@@ -55,6 +55,10 @@ def remaining(end):
         raise ScanError('Il sito ha impiegato troppo tempo a rispondere.')
     return left
 
+def request_headers(host):
+    return {'Host':host,'Accept':'text/html','Accept-Encoding':'identity',
+            'User-Agent':'FattiTrovareIA/1.0 Public page check','Connection':'close'}
+
 def fetch(url, deadline=None):
     url=page_url(url)
     end=deadline or time.monotonic()+TIME_BUDGET
@@ -78,8 +82,7 @@ def fetch(url, deadline=None):
             timer.daemon=True
             timer.start()
             conn.sock=wire
-            conn.request('GET',p.path,headers={'Accept':'text/html','Accept-Encoding':'identity',
-                         'User-Agent':'FattiTrovareIA/1.0 Public page check','Connection':'close'})
+            conn.request('GET',p.path,headers=request_headers(p.hostname))
             res=conn.getresponse()
             hdr=res.headers
             if res.status in (301,302,303,307,308):
@@ -87,6 +90,8 @@ def fetch(url, deadline=None):
                 if not location or hop==2:
                     raise ScanError('La pagina usa troppi reindirizzamenti o non indica la destinazione.')
                 next_url=page_url(urljoin(url,location))
+                if next_url==url:
+                    raise ScanError('La pagina rimanda a sé stessa e non si può verificare.')
                 target=urlsplit(next_url)
                 if (p.hostname.removeprefix('www.') != target.hostname.removeprefix('www.')
                     or p.scheme=='https' and target.scheme!='https'):
