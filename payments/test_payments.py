@@ -99,14 +99,47 @@ class Checks(unittest.TestCase):
         code=re.search(r'<code id="work-recovery">([^<]+)',page)[1]
         return code,self.a.work_status(code)['id'],ticket
 
-    def decide(self, ref, decision='approved', publisher='team', confirmed=True, auth=True):
+    def decide(self, ref, decision='approved', publisher='team', confirmed=True, auth=True, editor_confirmed=True):
         headers={'Content-Type':'application/json'}
         if auth: headers['Authorization']='Bearer operator-secret-for-tests-123'
-        obj={'request':ref,'decision':decision,'publisher':publisher,'scope_confirmed':confirmed}
+        obj={'request':ref,'decision':decision,'publisher':publisher,'scope_confirmed':confirmed,'editor_confirmed':editor_confirmed}
         return self.req('POST','/operator/work',json.dumps(obj),extras=headers)
 
     def pay_work(self, code, provider='stripe', **extras):
         return self.req('POST','/start',urlencode({'provider':provider,'work_code':code,**extras}))
+
+    def test_invite_is_a_checklist_not_a_credential_form(self):
+        self.assertEqual(self.req('GET','/work/access',auth=False)[0],401)
+        _,page=self.review('intervento')
+        self.assertIn('href="/work/access"',page)
+        code,ref,_=self.request_work()
+        status,_,help_page=self.req('GET','/work/access')
+        self.assertEqual(status,200)
+        for text in ('48 ore','invita','revoca','approvi la bozza','webmaster'):
+            self.assertIn(text,help_page)
+        self.assertNotIn('<input',help_page)
+        self.assertEqual(self.decide(ref,editor_confirmed=False)[0],400)
+        self.assertEqual(self.pay_work(code)[0],409)
+        self.assertEqual(self.decide(ref,publisher='webmaster',editor_confirmed=False)[0],200)
+
+    def test_editor_approval_expires_before_webmaster_approval(self):
+        team,team_ref,_=self.request_work()
+        web,web_ref,_=self.request_work(area='Prato')
+        self.assertEqual(self.decide(team_ref)[0],200)
+        self.assertEqual(self.decide(web_ref,publisher='webmaster',editor_confirmed=False)[0],200)
+        with self.a.db() as cx:
+            cx.execute('UPDATE work_requests SET decided=?',(int(time.time())-49*3600,))
+        self.assertEqual(self.pay_work(team)[0],409)
+        self.assertEqual(self.pay_work(web)[0],200)
+
+    def test_legacy_team_approval_needs_access_reconfirmed(self):
+        code,ref,_=self.request_work()
+        self.assertEqual(self.decide(ref)[0],200)
+        with self.a.db() as cx:
+            cx.execute('UPDATE work_requests SET editor_confirmed=0 WHERE id=?',(ref,))
+        self.assertEqual(self.pay_work(code)[0],409)
+        self.assertEqual(self.decide(ref)[0],200)
+        self.assertEqual(self.pay_work(code)[0],200)
 
     def test_intervention_waits_for_manual_approval(self):
         code,ref,ticket=self.request_work()
@@ -150,7 +183,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(self.decide(ref)[0],200)
         with self.a.db() as cx:
             cx.execute('UPDATE work_requests SET decided=0 WHERE id=?',(ref,))
-        self.assertIn('scaduta',self.req('POST','/work/status',urlencode({'work_code':other}))[2])
+        self.assertIn('non più valida',self.req('POST','/work/status',urlencode({'work_code':other}))[2])
         self.assertEqual(self.pay_work(other)[0],409)
         self.assertIsNone(self.s.offer)
 

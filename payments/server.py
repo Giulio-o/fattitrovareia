@@ -86,9 +86,9 @@ class App:
         with self.db() as cx:
             return work.pending(cx)
 
-    def decide_work(self, ref, decision, publisher):
+    def decide_work(self, ref, decision, publisher, editor_confirmed):
         with self.db() as cx:
-            return work.decide(cx,ref,decision,publisher)
+            return work.decide(cx,ref,decision,publisher,editor_confirmed)
 
     def create(self, provider, offer, scope, review_id, work_code=''):
         oid = secrets.token_hex(16)
@@ -147,6 +147,8 @@ def handler(app, operator_secret=''):
     status_form = ('<form action="/work/status" method="post"><label for="work-code">Codice della richiesta</label> '
                    '<input id="work-code" name="work_code" required maxlength="43" autocomplete="off">'
                    '<button>Controlla lo stato</button></form>')
+
+    access_help = '<p><a href="/work/access">Come dare accesso senza condividere password</a></p>'
 
     def payment_buttons(field,value):
         buttons=''.join(f'<button name="provider" value="{method}">{method.title()} Sandbox</button> ' for method in app.providers)
@@ -241,6 +243,20 @@ def handler(app, operator_secret=''):
             if p.path=='/':
                 note='' if app.providers else '<p>Checkout disattivato: nessun pagamento disponibile.</p>'
                 return self.reply(200,note+form()+'<p><a href="/report">Riapri un report</a> · <a href="/work/status">Controlla una richiesta di intervento</a></p>')
+            if p.path == '/work/access':
+                return self.reply(200,
+                    '<h2>Invito temporaneo al tuo sito</h2>'
+                    '<ol><li>Concorda con noi la pagina e l’indirizzo professionale a cui inviare l’invito. '
+                    'Dal pannello del tuo sito, invita quell’account: non condividere il tuo accesso.</li>'
+                    '<li>Dai solo i permessi necessari per preparare la bozza. '
+                    'Se non puoi limitarli e non vuoi dare accesso più ampio, lascia che pubblichi il tuo webmaster. '
+                    'Non serve un account amministratore.</li>'
+                    '<li>Concorda una finestra di massimo 48 ore. Attiva la scadenza se il sito la supporta; '
+                    'altrimenti revoca tu l’accesso. Prima approvi la bozza, poi si pubblica; '
+                    'revoca subito dopo il lavoro, anche se le 48 ore non sono passate.</li></ol>'
+                    '<p>La password dell’account invitato viene impostata sul tuo sito tramite il suo invito, '
+                    'se prevista. Qui non chiediamo password, link di invito o codici di accesso.</p>'
+                    '<p><a href="/work/status">Controlla lo stato della richiesta</a></p>')
             if p.path == '/work/status':
                 return self.reply(200,'<h2>Stato della richiesta di intervento</h2>'+status_form)
             if p.path == '/report':
@@ -309,11 +325,16 @@ def handler(app, operator_secret=''):
                     if self.headers.get_content_type()!='application/json':
                         return self.reply(415)
                     obj=json.loads(self.read_body(1024))
-                    if not isinstance(obj,dict) or set(obj)!={'request','decision','publisher','scope_confirmed'} or not all(isinstance(obj[k],str) for k in ('request','decision','publisher')):
+                    if not isinstance(obj,dict) or not {'request','decision','publisher','scope_confirmed'} <= set(obj) <= {'request','decision','publisher','scope_confirmed','editor_confirmed'} or not all(isinstance(obj[k],str) for k in ('request','decision','publisher')):
                         return self.reply(400)
                     if obj['decision']=='approved' and obj['scope_confirmed'] is not True:
                         return self.reply(400, '<p>Conferma prima che la pagina si possa modificare e chi pubblicherà.</p>')
-                    return self.reply(app.decide_work(obj['request'],obj['decision'],obj['publisher']))
+                    editor_confirmed=obj.get('editor_confirmed',False)
+                    if type(editor_confirmed) is not bool:
+                        return self.reply(400)
+                    if obj['decision']=='approved' and obj['publisher']=='team' and not editor_confirmed:
+                        return self.reply(400,'<p>Verifica l’invito nominativo e i permessi di modifica prima di approvare.</p>')
+                    return self.reply(app.decide_work(obj['request'],obj['decision'],obj['publisher'],editor_confirmed))
                 if path == '/operator/report':
                     supplied=self.headers.get('Authorization','').encode('latin1')
                     if not op_auth or not hmac.compare_digest(supplied,op_auth):
@@ -349,7 +370,7 @@ def handler(app, operator_secret=''):
                              '<p>Prima confermiamo che la pagina si può modificare e chi pubblicherà. Non inserire password.</p>'
                              '<button>Invia richiesta senza pagare</button></form>'
                              if offer=='intervento' else payment_buttons('review',ticket))
-                    return self.reply(200,f'<h2>Stai chiedendo: {label} · €{euros(cents)}</h2>'+scope_text(scope)+payment+'<details><summary>Modifica i dati</summary>'+form(scope,offer)+'</details>')
+                    return self.reply(200,f'<h2>Stai chiedendo: {label} · €{euros(cents)}</h2>'+scope_text(scope)+payment+(access_help if offer=='intervento' else '')+'<details><summary>Modifica i dati</summary>'+form(scope,offer)+'</details>')
                 if path == '/work/request':
                     offer,scope,ref=intake.checked(app.review_key,f.get('review',''))
                     if offer!='intervento':
@@ -359,7 +380,7 @@ def handler(app, operator_secret=''):
                         return self.reply(409,'<p>Richiesta già inviata. Usa il codice che hai salvato.</p>')
                     return self.reply(200,'<h2>Richiesta ricevuta, nessun addebito</h2>'
                                          f'<p>Salva questo codice privato: <code id="work-recovery">{code}</code></p>'
-                                         '<p><a href="/work/status">Controlla lo stato</a></p>')
+                                         '<p><a href="/work/status">Controlla lo stato</a></p>'+access_help)
                 if path == '/work/status':
                     code=f.get('work_code','').strip()
                     case=app.work_status(code)
@@ -369,14 +390,15 @@ def handler(app, operator_secret=''):
                     if case['order_id']:
                         return self.reply(200,'<h2>Checkout già creato</h2>'+scope+'<p><a href="/report">Riapri il report con il codice ordine</a></p>')
                     if case['decision']=='pending':
-                        return self.reply(200,'<h2>Richiesta in valutazione, nessun addebito</h2>'+scope+status_form)
+                        return self.reply(200,'<h2>Richiesta in valutazione, nessun addebito</h2>'+scope+access_help+status_form)
                     if case['decision']=='declined':
                         return self.reply(200,'<h2>Intervento non approvato, nessun addebito</h2>'+scope)
                     if not work.current(case):
-                        return self.reply(200,'<h2>Conferma scaduta, nessun addebito</h2>'+scope+
+                        return self.reply(200,'<h2>Conferma non più valida, nessun addebito</h2>'+scope+
                                              '<p><a href="/">Invia una nuova richiesta</a></p>')
                     return self.reply(200,'<h2>Intervento approvato · €149.00</h2>'+scope+
                                       '<p>Pubblica: '+html.escape(work.PUBLISHERS[case['publisher']])+'</p>'+
+                                      (access_help if case['publisher']=='team' else '')+
                                       payment_buttons('work_code',code))
                 if path == '/start':
                     provider=f.get('provider')
