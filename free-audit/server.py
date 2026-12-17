@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from html import escape
+from urllib.parse import urlsplit
 import os
 from pathlib import Path
 import ssl
@@ -40,7 +42,18 @@ def bounded(url, reader):
     try: return diagnose(*task.result(timeout=9))
     except FutureTimeout: raise ScanError('Il sito ha impiegato troppo tempo a rispondere.') from None
 
-def handler(origin, reader=fetch):
+def checkout_url(value):
+    if not value: return ''
+    p=urlsplit(value)
+    if (p.hostname and not p.username and not p.password and '%' not in p.netloc
+        and not p.query and not p.fragment and p.path in ('','/')
+        and (p.scheme=='https' or (p.scheme=='http' and p.hostname in ('localhost','127.0.0.1')))):
+        return value.rstrip('/')+'/'
+    raise ValueError('FT_AUDIT_OFFER_URL richiede un’origine HTTPS di staging o localhost.')
+
+def handler(origin, reader=fetch, offer_url=''):
+    offer_url=checkout_url(offer_url)
+
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             self.request.settimeout(4)
@@ -60,10 +73,14 @@ def handler(origin, reader=fetch):
         def output(self,status,obj):
             self.emit(status,json.dumps(obj,ensure_ascii=False).encode(), 'application/json; charset=utf-8')
         def do_GET(self):
-            routes={'/':('index.html','text/html'),'/check.js':('check.js','application/javascript'),
+            routes={'/':('index.html','text/html'),'/check.js':('check.js','application/javascript'),'/handoff.js':('handoff.js','application/javascript'),
                     '/style.css':('style.css','text/css')}
             if self.path not in routes: return self.output(404,{'error':'Percorso non disponibile.'})
-            name,mime=routes[self.path]; self.emit(200,(ROOT/name).read_bytes(),mime+'; charset=utf-8')
+            name,mime=routes[self.path]
+            body=(ROOT/name).read_bytes()
+            if name=='index.html':
+                body=body.replace(b'%%OFFER_URL%%',escape(offer_url,quote=True).encode())
+            self.emit(200,body,mime+'; charset=utf-8')
         def do_POST(self):
             if self.path!='/check': return self.output(404,{'error':'Percorso non disponibile.'})
             if self.headers.get('Origin')!=origin: return self.output(403,{'error':'Richiesta non consentita.'})
@@ -105,6 +122,6 @@ def main():
     port=int(os.environ.get('FT_AUDIT_PORT','8099'))
     bind=os.environ.get('FT_AUDIT_BIND','127.0.0.1')
     origin=os.environ.get('FT_AUDIT_ORIGIN',f'http://127.0.0.1:{port}')
-    Server((bind,port),handler(origin)).serve_forever()
+    Server((bind,port),handler(origin,offer_url=os.environ.get('FT_AUDIT_OFFER_URL',''))).serve_forever()
 
 if __name__=='__main__': main()

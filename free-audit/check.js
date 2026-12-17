@@ -1,10 +1,12 @@
 'use strict';
 const form=document.querySelector('#check');
 const id=x=>document.getElementById(x);
+const offerLink=id('offer-link');
+const choice=globalThis.FTAuditHandoff;
 form.addEventListener('submit',async e=>{
   e.preventDefault();
   const button=form.querySelector('button');
-  button.disabled=true; id('result').hidden=true;
+  button.disabled=true; id('result').hidden=true; offerLink.hidden=true; offerLink.removeAttribute('href');
   id('status').textContent='Sto leggendo la pagina pubblica…';
   try {
     const r=await fetch('/check',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -15,6 +17,8 @@ form.addEventListener('submit',async e=>{
     id('out-url').textContent='Pagina: '+data.url;
     id('out-proof').textContent=data.finding?.evidence||'Ho controllato direttive di indicizzazione, titolo e intestazione nell’HTML iniziale.';
     id('out-next').textContent=data.finding?.next||'Puoi ora fare il test guidato su Google per misurare la visibilità reale.';
+    const handoff=choice?.target(offerLink.dataset.checkout,data);
+    if(handoff){offerLink.href=handoff;offerLink.hidden=false;}
     id('result').hidden=false;
     id('status').textContent=data.status==='checked'?'Risultato pronto.':'Non verificato.';
   } catch(error) {
