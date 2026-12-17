@@ -11,6 +11,7 @@ import re
 import secrets
 import sqlite3
 import intake
+import qualification as work
 from contextlib import contextmanager
 from urllib.parse import parse_qs, urlsplit
 
@@ -20,6 +21,9 @@ import fulfillment as reports
 
 OFFERS = {'correzioni': (2990, 'Correzioni scritte'),
           'intervento': (14900, 'Una pagina e nuovo test')}
+
+class NotApproved(ValueError):
+    pass
 
 class App:
     def __init__(self, path, base, access, stripe=None, paypal=None, webhook=''):
@@ -41,6 +45,7 @@ class App:
                            state TEXT NOT NULL DEFAULT 'pending',
                            UNIQUE(provider, provider_id))''')
             reports.initialize(cx)
+            work.initialize(cx)
             cx.execute("CREATE TABLE IF NOT EXISTS order_scope (order_id TEXT PRIMARY KEY REFERENCES orders(id), review_id TEXT UNIQUE NOT NULL, page TEXT NOT NULL, service TEXT NOT NULL, area TEXT NOT NULL)")
 
     @contextmanager
@@ -69,11 +74,34 @@ class App:
         with self.db() as cx:
             return cx.execute('SELECT page,service,area FROM order_scope WHERE order_id=?',(oid,)).fetchone()
 
-    def create(self, provider, offer, scope, review_id):
+    def request_work(self, review_id, scope):
+        with self.db() as cx:
+            return work.request(cx,review_id,scope)
+
+    def work_status(self, code):
+        with self.db() as cx:
+            return work.lookup(cx,code)
+
+    def pending_work(self):
+        with self.db() as cx:
+            return work.pending(cx)
+
+    def decide_work(self, ref, decision, publisher):
+        with self.db() as cx:
+            return work.decide(cx,ref,decision,publisher)
+
+    def create(self, provider, offer, scope, review_id, work_code=''):
         oid = secrets.token_hex(16)
         code = reports.issue_code()
         amount, label = OFFERS[offer]
         with self.db() as cx:
+            cx.execute('BEGIN IMMEDIATE')
+            if offer=='intervento':
+                case=work.lookup(cx,work_code)
+                if not work.current(case):
+                    raise NotApproved()
+                scope={k:case[k] for k in intake.FIELDS}
+                review_id='work:'+case['id']
             cx.execute('INSERT INTO orders (id,provider,offer,amount) VALUES (?,?,?,?)',
                        (oid, provider, offer, amount))
             cx.execute('INSERT INTO order_scope VALUES (?,?,?,?,?)',
@@ -116,6 +144,15 @@ def handler(app, operator_secret=''):
                      '<input id="code" name="code" required maxlength="43" autocomplete="off">'
                      '<button>Recupera il report</button></form>')
 
+    status_form = ('<form action="/work/status" method="post"><label for="work-code">Codice della richiesta</label> '
+                   '<input id="work-code" name="work_code" required maxlength="43" autocomplete="off">'
+                   '<button>Controlla lo stato</button></form>')
+
+    def payment_buttons(field,value):
+        buttons=''.join(f'<button name="provider" value="{method}">{method.title()} Sandbox</button> ' for method in app.providers)
+        return (f'<form action="/start" method="post"><input type="hidden" name="{field}" value="{value}">{buttons}</form>'
+                if buttons else '<p>Pagamento disattivato.</p>')
+
     def scope_text(s):
         if not s: return ''
         return '<dl>'+''.join('<dt>'+intake.LABELS[k]+'</dt><dd>'+html.escape(s[k])+'</dd>' for k in intake.FIELDS)+'</dl>'
@@ -123,7 +160,7 @@ def handler(app, operator_secret=''):
     def form(old=None, offer='correzioni'):
         v=old or {}
         select=''.join(f'<option value="{k}"'+(' selected' if k==offer else '')+
-                       f'>{label} · €{euros(cents)}</option>' for k,(cents,label) in OFFERS.items())
+                       f'>{label} · €{euros(cents)}'+(' dopo conferma' if k=='intervento' else '')+'</option>' for k,(cents,label) in OFFERS.items())
         inputs=''.join(f'<p><label for="{k}">{intake.LABELS[k]}</label><br>'
                        f'<input id="{k}" name="{k}" value="{html.escape(v.get(k,""))}" required maxlength="{intake.LIMITS[k]}"></p>'
                        for k in intake.FIELDS)
@@ -189,16 +226,23 @@ def handler(app, operator_secret=''):
         def do_GET(self):
             p=urlsplit(self.path)
             q=parse_qs(p.query)
-            if p.path=='/operator/intake':
+            if p.path in ('/operator/intake','/operator/work'):
                 if not op_auth or not hmac.compare_digest(self.headers.get('Authorization','').encode('latin1'),op_auth):
                     return self.reply(404)
+                if p.path=='/operator/work':
+                    rows=app.pending_work()
+                    return self.reply(200,'<h2>Richieste da valutare</h2>'+''.join(
+                        '<p>Riferimento: <code>'+row['id']+'</code></p>'+scope_text(row) for row in rows)
+                        if rows else '<p>Nessuna richiesta da valutare.</p>')
                 o=app.scope(q.get('order',[''])[0])
                 return self.reply(200,scope_text(o)) if o else self.reply(404)
             if not self.allowed(): return
             if p.path=='/prefill.js': return self.reply(200,script=True)
             if p.path=='/':
                 note='' if app.providers else '<p>Checkout disattivato: nessun pagamento disponibile.</p>'
-                return self.reply(200,note+form()+'<p><a href="/report">Riapri un report</a></p>')
+                return self.reply(200,note+form()+'<p><a href="/report">Riapri un report</a> · <a href="/work/status">Controlla una richiesta di intervento</a></p>')
+            if p.path == '/work/status':
+                return self.reply(200,'<h2>Stato della richiesta di intervento</h2>'+status_form)
             if p.path == '/report':
                 o=self.access_order()
                 if not o:
@@ -258,6 +302,18 @@ def handler(app, operator_secret=''):
                         return self.reply(404)
                     status = app.stripe_event(self.read_body(262144), self.headers.get('Stripe-Signature',''))
                     return self.reply(status)
+                if path == '/operator/work':
+                    supplied=self.headers.get('Authorization','').encode('latin1')
+                    if not op_auth or not hmac.compare_digest(supplied,op_auth):
+                        return self.reply(404)
+                    if self.headers.get_content_type()!='application/json':
+                        return self.reply(415)
+                    obj=json.loads(self.read_body(1024))
+                    if not isinstance(obj,dict) or set(obj)!={'request','decision','publisher','scope_confirmed'} or not all(isinstance(obj[k],str) for k in ('request','decision','publisher')):
+                        return self.reply(400)
+                    if obj['decision']=='approved' and obj['scope_confirmed'] is not True:
+                        return self.reply(400, '<p>Conferma prima che la pagina si possa modificare e chi pubblicherà.</p>')
+                    return self.reply(app.decide_work(obj['request'],obj['decision'],obj['publisher']))
                 if path == '/operator/report':
                     supplied=self.headers.get('Authorization','').encode('latin1')
                     if not op_auth or not hmac.compare_digest(supplied,op_auth):
@@ -289,17 +345,55 @@ def handler(app, operator_secret=''):
                         return self.reply(400,'<p>Controlla che l’indirizzo sia pubblico e compila servizio e zona.</p>'+form(f,offer))
                     cents,label=OFFERS[offer]
                     ticket=intake.sign(app.review_key,offer,scope)
-                    buttons=''.join(f'<button name="provider" value="{method}">{method.title()} Sandbox</button> ' for method in app.providers)
-                    payment=(f'<form action="/start" method="post"><input type="hidden" name="review" value="{ticket}">{buttons}</form>'
-                             if buttons else '<p>Pagamento disattivato.</p>')
+                    payment=(f'<form action="/work/request" method="post"><input type="hidden" name="review" value="{ticket}">'
+                             '<p>Prima confermiamo che la pagina si può modificare e chi pubblicherà. Non inserire password.</p>'
+                             '<button>Invia richiesta senza pagare</button></form>'
+                             if offer=='intervento' else payment_buttons('review',ticket))
                     return self.reply(200,f'<h2>Stai chiedendo: {label} · €{euros(cents)}</h2>'+scope_text(scope)+payment+'<details><summary>Modifica i dati</summary>'+form(scope,offer)+'</details>')
+                if path == '/work/request':
+                    offer,scope,ref=intake.checked(app.review_key,f.get('review',''))
+                    if offer!='intervento':
+                        return self.reply(400)
+                    try: code=app.request_work(ref,scope)
+                    except sqlite3.IntegrityError:
+                        return self.reply(409,'<p>Richiesta già inviata. Usa il codice che hai salvato.</p>')
+                    return self.reply(200,'<h2>Richiesta ricevuta, nessun addebito</h2>'
+                                         f'<p>Salva questo codice privato: <code id="work-recovery">{code}</code></p>'
+                                         '<p><a href="/work/status">Controlla lo stato</a></p>')
+                if path == '/work/status':
+                    code=f.get('work_code','').strip()
+                    case=app.work_status(code)
+                    if not case:
+                        return self.reply(404,'<p>Codice richiesta non valido.</p>'+status_form)
+                    scope=scope_text(case)
+                    if case['order_id']:
+                        return self.reply(200,'<h2>Checkout già creato</h2>'+scope+'<p><a href="/report">Riapri il report con il codice ordine</a></p>')
+                    if case['decision']=='pending':
+                        return self.reply(200,'<h2>Richiesta in valutazione, nessun addebito</h2>'+scope+status_form)
+                    if case['decision']=='declined':
+                        return self.reply(200,'<h2>Intervento non approvato, nessun addebito</h2>'+scope)
+                    if not work.current(case):
+                        return self.reply(200,'<h2>Conferma scaduta, nessun addebito</h2>'+scope+
+                                             '<p><a href="/">Invia una nuova richiesta</a></p>')
+                    return self.reply(200,'<h2>Intervento approvato · €149.00</h2>'+scope+
+                                      '<p>Pubblica: '+html.escape(work.PUBLISHERS[case['publisher']])+'</p>'+
+                                      payment_buttons('work_code',code))
                 if path == '/start':
                     provider=f.get('provider')
                     if provider not in app.providers:
                         return self.reply(400, '<p>Metodo di prova non disponibile.</p>')
-                    offer,scope,review_id=intake.checked(app.review_key,f.get('review',''))
-                    if offer not in OFFERS: return self.reply(400)
-                    try: url,oid,code=app.create(provider,offer,scope,review_id)
+                    work_code=f.get('work_code','')
+                    if work_code and not f.get('review'):
+                        offer,scope,review_id='intervento',{},''
+                    elif not work_code:
+                        offer,scope,review_id=intake.checked(app.review_key,f.get('review',''))
+                        if offer!='correzioni':
+                            return self.reply(409,'<p>Prima serve una richiesta approvata.</p>')
+                    else:
+                        return self.reply(400)
+                    try: url,oid,code=app.create(provider,offer,scope,review_id,work_code)
+                    except NotApproved:
+                        return self.reply(409,'<p>Prima serve una richiesta approvata.</p>')
                     except sqlite3.IntegrityError:
                         return self.reply(409,'<p>Riepilogo già utilizzato. Riapri il report prima di creare un altro ordine.</p><a href="/report">Riapri il report</a>')
                     return self.reply(200, '<h2>Salva il codice prima di continuare</h2>'

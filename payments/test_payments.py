@@ -90,6 +90,79 @@ class Checks(unittest.TestCase):
         self.assertEqual(status,200)
         return re.search(r'name="review" value="([^"]+)',page)[1],page
 
+    def request_work(self, **fields):
+        ticket,page=self.review('intervento',**fields)
+        self.assertIn('Invia richiesta senza pagare',page)
+        self.assertNotIn('action="/start"',page)
+        status,_,page=self.req('POST','/work/request',urlencode({'review':ticket}))
+        self.assertEqual(status,200)
+        code=re.search(r'<code id="work-recovery">([^<]+)',page)[1]
+        return code,self.a.work_status(code)['id'],ticket
+
+    def decide(self, ref, decision='approved', publisher='team', confirmed=True, auth=True):
+        headers={'Content-Type':'application/json'}
+        if auth: headers['Authorization']='Bearer operator-secret-for-tests-123'
+        obj={'request':ref,'decision':decision,'publisher':publisher,'scope_confirmed':confirmed}
+        return self.req('POST','/operator/work',json.dumps(obj),extras=headers)
+
+    def pay_work(self, code, provider='stripe', **extras):
+        return self.req('POST','/start',urlencode({'provider':provider,'work_code':code,**extras}))
+
+    def test_intervention_waits_for_manual_approval(self):
+        code,ref,ticket=self.request_work()
+        self.assertEqual(self.req('POST','/start',urlencode({'provider':'stripe','review':ticket}))[0],409)
+        self.assertEqual(self.req('POST','/work/request',urlencode({'review':ticket}))[0],409)
+        self.assertEqual(self.pay_work(code)[0],409)
+        self.assertIsNone(self.s.offer)
+        with self.a.db() as cx:
+            self.assertEqual(cx.execute('SELECT count(*) FROM orders').fetchone()[0],0)
+            self.assertIsNone(cx.execute('SELECT id FROM work_requests WHERE code_hash=?',(code,)).fetchone())
+        self.assertNotIn('action="/start"',self.req('POST','/work/status',urlencode({'work_code':code}))[2])
+        self.assertEqual(self.req('GET','/operator/work')[0],404)
+        queue=self.req('GET','/operator/work',extras={'Authorization':'Bearer operator-secret-for-tests-123'})[2]
+        self.assertIn(ref,queue)
+        self.assertIn('Cessione quote',queue)
+        self.assertNotIn(code,queue)
+        self.assertEqual(self.decide(ref,auth=False)[0],404)
+        self.assertEqual(self.decide(ref,confirmed=False)[0],400)
+        self.assertEqual(self.decide(ref,publisher='')[0],400)
+        self.assertEqual(self.decide(ref,publisher='webmaster')[0],200)
+        self.assertIsNone(self.s.offer)
+        self.assertEqual(self.req('POST','/work/status',urlencode({'work_code':ref}))[0],404)
+        status,_,page=self.req('POST','/work/status',urlencode({'work_code':code}))
+        self.assertEqual(status,200)
+        self.assertIn('webmaster',page)
+        self.assertIn('action="/start"',page)
+        self.assertEqual(self.pay_work(code,area='alterata',amount=1)[0],200)
+        oid=self.s.offer['client_reference_id'][0]
+        self.assertEqual(self.a.scope(oid)['area'],'Agliana')
+        self.assertEqual(self.s.offer['line_items[0][price_data][unit_amount]'],['14900'])
+        self.assertEqual(self.pay_work(code,'paypal')[0],409)
+        self.assertIsNone(self.p.ref)
+
+    def test_declined_and_expired_interventions_never_create_checkout(self):
+        code,ref,_=self.request_work()
+        self.assertEqual(self.decide(ref,'declined','')[0],200)
+        self.assertEqual(self.decide(ref)[0],409)
+        self.assertIn('non approvato',self.req('POST','/work/status',urlencode({'work_code':code}))[2])
+        self.assertEqual(self.pay_work(code)[0],409)
+        other,ref,_=self.request_work(area='Prato')
+        self.assertEqual(self.decide(ref)[0],200)
+        with self.a.db() as cx:
+            cx.execute('UPDATE work_requests SET decided=0 WHERE id=?',(ref,))
+        self.assertIn('scaduta',self.req('POST','/work/status',urlencode({'work_code':other}))[2])
+        self.assertEqual(self.pay_work(other)[0],409)
+        self.assertIsNone(self.s.offer)
+
+    def test_concurrent_intervention_starts_create_one_order(self):
+        code,ref,_=self.request_work()
+        self.assertEqual(self.decide(ref)[0],200)
+        with ThreadPoolExecutor(4) as pool:
+            outcomes=list(pool.map(lambda p:self.pay_work(code,p)[0],['stripe','paypal','stripe','paypal']))
+        self.assertEqual(sorted(outcomes),[200,409,409,409])
+        with self.a.db() as cx:
+            self.assertEqual(cx.execute('SELECT count(*) FROM orders').fetchone()[0],1)
+
     def start(self, provider='stripe',offer='correzioni'):
         ticket,_=self.review(offer)
         return self.req('POST','/start',urlencode({'provider':provider,'review':ticket,'amount':1}))
@@ -137,7 +210,9 @@ class Checks(unittest.TestCase):
         self.assertEqual(self.a.find(oid)['state'],'paid')
 
     def test_paypal_get_does_not_capture_completed_once(self):
-        self.assertEqual(self.start('paypal','intervento')[0],200)
+        code,ref,_=self.request_work()
+        self.assertEqual(self.decide(ref)[0],200)
+        self.assertEqual(self.pay_work(code,'paypal')[0],200)
         self.assertEqual(self.p.amount,{'currency_code':'EUR','value':'149.00'})
         oid=self.p.ref
         path='/return?order='+oid+'&token=SANDBOX123'
@@ -210,9 +285,9 @@ class Checks(unittest.TestCase):
         self.assertIn('Report in preparazione',self.req('GET','/report')[2])
 
     def test_review_can_be_edited_and_scope_stays_with_order(self):
-        ticket,page=self.review('intervento',service='Bilancio e fiscalità',area='Prato')
+        ticket,page=self.review('correzioni',service='Bilancio e fiscalità',area='Prato')
         self.assertIn('Bilancio e fiscalità',page)
-        self.assertIn('€149.00',page)
+        self.assertIn('€29.90',page)
         self.assertIn('Modifica i dati',page)
         first=self.req('POST','/start',urlencode({'provider':'stripe','review':ticket,'area':'cambiata'}))
         self.assertEqual(first[0],200)
