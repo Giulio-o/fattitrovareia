@@ -11,7 +11,7 @@ import tempfile
 from threading import Thread
 import time
 import unittest
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 from providers import PayPal, Stripe, Upstream, signed_stripe, verified_paypal
 from server import App, handler, sandbox_gate
@@ -84,8 +84,18 @@ class Checks(unittest.TestCase):
         c.close()
         return res
 
+    def review(self, offer='correzioni', **overrides):
+        fields={'page':'https://esempio.it/servizi','service':'Cessione quote','area':'Agliana','offer':offer}
+        status,_,page=self.req('POST','/review',urlencode({**fields,**overrides}))
+        self.assertEqual(status,200)
+        return re.search(r'name="review" value="([^"]+)',page)[1],page
+
+    def start(self, provider='stripe',offer='correzioni'):
+        ticket,_=self.review(offer)
+        return self.req('POST','/start',urlencode({'provider':provider,'review':ticket,'amount':1}))
+
     def new_stripe(self):
-        status,_,page=self.req('POST','/start','provider=stripe&offer=correzioni&amount=1')
+        status,_,page=self.start()
         self.assertEqual(status,200)
         self.assertIn('https://checkout.stripe.com/',page)
         self.code=re.search(r'<code id="recovery-code">([^<]+)',page)[1]
@@ -127,7 +137,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(self.a.find(oid)['state'],'paid')
 
     def test_paypal_get_does_not_capture_completed_once(self):
-        self.assertEqual(self.req('POST','/start','provider=paypal&offer=intervento')[0],200)
+        self.assertEqual(self.start('paypal','intervento')[0],200)
         self.assertEqual(self.p.amount,{'currency_code':'EUR','value':'149.00'})
         oid=self.p.ref
         path='/return?order='+oid+'&token=SANDBOX123'
@@ -143,7 +153,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(self.p.capture_keys,['cap-'+oid])
 
     def test_paypal_mismatch_refused_before_capture(self):
-        self.req('POST','/start','provider=paypal&offer=correzioni')
+        self.start('paypal')
         oid=self.p.ref
         self.p.approved=True
         self.p.amount['value']='29.91'
@@ -191,13 +201,37 @@ class Checks(unittest.TestCase):
             self.assertEqual(cx.execute('SELECT count(*) FROM reports WHERE order_id=?',(oid,)).fetchone()[0],1)
 
     def test_paypal_report_starts_only_after_completed_capture(self):
-        self.req('POST','/start','provider=paypal&offer=correzioni')
+        self.start('paypal')
         oid=self.p.ref
         f='order='+oid+'&token=SANDBOX123'
         self.assertIn('non ancora confermato',self.req('GET','/report')[2])
         self.p.approved=True
         self.assertEqual(self.req('POST','/paypal/confirm',f)[0],200)
         self.assertIn('Report in preparazione',self.req('GET','/report')[2])
+
+    def test_review_can_be_edited_and_scope_stays_with_order(self):
+        ticket,page=self.review('intervento',service='Bilancio e fiscalità',area='Prato')
+        self.assertIn('Bilancio e fiscalità',page)
+        self.assertIn('€149.00',page)
+        self.assertIn('Modifica i dati',page)
+        first=self.req('POST','/start',urlencode({'provider':'stripe','review':ticket,'area':'cambiata'}))
+        self.assertEqual(first[0],200)
+        oid=self.s.offer['client_reference_id'][0]
+        self.assertEqual(dict(self.a.scope(oid)),{'page':'https://esempio.it/servizi','service':'Bilancio e fiscalità','area':'Prato'})
+        self.assertNotIn('Bilancio',str(self.s.offer))
+        self.assertEqual(self.req('POST','/start',urlencode({'provider':'stripe','review':ticket}))[0],409)
+        self.assertEqual(self.req('GET','/operator/intake?order='+oid)[0],404)
+        op={'Authorization':'Bearer operator-secret-for-tests-123'}
+        self.assertIn('Bilancio e fiscalità',self.req('GET','/operator/intake?order='+oid,extras=op)[2])
+
+    def test_missing_private_or_tampered_scope_rejected(self):
+        for url in ('','https://esempio.it/?token=privato','http://127.0.0.1/'):
+            f=urlencode({'offer':'correzioni','page':url,'service':'A','area':'B'})
+            self.assertEqual(self.req('POST','/review',f)[0],400)
+        ticket,page=self.review()
+        changed=('A' if not ticket.startswith('A') else 'B')+ticket[1:]
+        self.assertEqual(self.req('POST','/start',urlencode({'provider':'stripe','review':changed}))[0],400)
+        self.assertIsNone(self.s.offer)
 
     def test_live_rejected(self):
         with self.assertRaises(ValueError):

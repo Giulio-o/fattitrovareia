@@ -2,6 +2,7 @@
 import base64
 import hmac
 import html
+from pathlib import Path
 from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -9,6 +10,7 @@ import os
 import re
 import secrets
 import sqlite3
+import intake
 from contextlib import contextmanager
 from urllib.parse import parse_qs, urlsplit
 
@@ -29,6 +31,7 @@ class App:
         if len(access) < 20 or not access.isascii():
             raise ValueError('FT_ACCESS deve essere un segreto ASCII di almeno 20 caratteri.')
         self.path, self.base, self.webhook = path, base, webhook
+        self.review_key = hmac.digest(access.encode(),b'fatti-intake-v1','sha256')
         self.auth = b'Basic ' + base64.b64encode(('pilot:' + access).encode())
         self.providers = {k:v for k,v in [('stripe', stripe), ('paypal', paypal)] if v}
         with self.db() as cx:
@@ -38,6 +41,7 @@ class App:
                            state TEXT NOT NULL DEFAULT 'pending',
                            UNIQUE(provider, provider_id))''')
             reports.initialize(cx)
+            cx.execute("CREATE TABLE IF NOT EXISTS order_scope (order_id TEXT PRIMARY KEY REFERENCES orders(id), review_id TEXT UNIQUE NOT NULL, page TEXT NOT NULL, service TEXT NOT NULL, area TEXT NOT NULL)")
 
     @contextmanager
     def db(self):
@@ -61,13 +65,19 @@ class App:
         with self.db() as cx:
             return reports.publish(cx,oid,content)
 
-    def create(self, provider, offer):
+    def scope(self,oid):
+        with self.db() as cx:
+            return cx.execute('SELECT page,service,area FROM order_scope WHERE order_id=?',(oid,)).fetchone()
+
+    def create(self, provider, offer, scope, review_id):
         oid = secrets.token_hex(16)
         code = reports.issue_code()
         amount, label = OFFERS[offer]
         with self.db() as cx:
             cx.execute('INSERT INTO orders (id,provider,offer,amount) VALUES (?,?,?,?)',
                        (oid, provider, offer, amount))
+            cx.execute('INSERT INTO order_scope VALUES (?,?,?,?,?)',
+                       (oid,review_id,scope['page'],scope['service'],scope['area']))
             reports.register(cx,oid,code)
         pid, url = self.providers[provider].create({'id': oid, 'amount': amount, 'label': label}, self.base)
         with self.db() as cx:
@@ -106,15 +116,31 @@ def handler(app, operator_secret=''):
                      '<input id="code" name="code" required maxlength="43" autocomplete="off">'
                      '<button>Recupera il report</button></form>')
 
+    def scope_text(s):
+        if not s: return ''
+        return '<dl>'+''.join('<dt>'+intake.LABELS[k]+'</dt><dd>'+html.escape(s[k])+'</dd>' for k in intake.FIELDS)+'</dl>'
+
+    def form(old=None, offer='correzioni'):
+        v=old or {}
+        select=''.join(f'<option value="{k}"'+(' selected' if k==offer else '')+
+                       f'>{label} · €{euros(cents)}</option>' for k,(cents,label) in OFFERS.items())
+        inputs=''.join(f'<p><label for="{k}">{intake.LABELS[k]}</label><br>'
+                       f'<input id="{k}" name="{k}" value="{html.escape(v.get(k,""))}" required maxlength="{intake.LIMITS[k]}"></p>'
+                       for k in intake.FIELDS)
+        return ('<form action="/review" method="post"><label for="offer">Offerta</label> '
+                '<select id="offer" name="offer">'+select+'</select>'+inputs+
+                '<button>Controlla il riepilogo</button></form><script defer src="/prefill.js"></script>')
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass  # Do not log retry tokens, references, or callback query strings.
 
-        def reply(self, status, message='', location=None, auth=False, recover=None):
+        def reply(self, status, message='', location=None, auth=False, recover=None, script=False):
             body = ('<!doctype html><html lang="it"><meta charset="utf-8">'
                     '<meta name="viewport" content="width=device-width,initial-scale=1">'
                     '<title>FattiTrovareIA · ambiente di prova</title>'
                     '<h1>Pagamenti di prova</h1><p>Nessun addebito reale.</p>' + message).encode()
+            if script: body=(Path(__file__).parent/'prefill.js').read_bytes()
             self.send_response(status)
             if location:
                 self.send_header('Location', location)
@@ -124,12 +150,12 @@ def handler(app, operator_secret=''):
                 self.send_header('Set-Cookie','ft_report='+recover+flags)
             if auth:
                 self.send_header('WWW-Authenticate', 'Basic realm="FattiTrovareIA test", charset="UTF-8"')
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Type', ('application/javascript' if script else 'text/html')+'; charset=utf-8')
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Robots-Tag', 'noindex, nofollow')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
-            self.send_header('Content-Security-Policy', "default-src 'none'; form-action 'self' https://checkout.stripe.com https://www.sandbox.paypal.com; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'self'; form-action 'self' https://checkout.stripe.com https://www.sandbox.paypal.com; frame-ancestors 'none'; base-uri 'none'")
             self.send_header('Content-Length', str(len(body) if status != 204 else 0))
             self.end_headers()
             if status != 204:
@@ -161,24 +187,23 @@ def handler(app, operator_secret=''):
                 return None
 
         def do_GET(self):
-            if not self.allowed():
-                return
-            p = urlsplit(self.path)
-            q = parse_qs(p.query)
-            if p.path == '/':
-                cards=[]
-                for name,(cents,label) in OFFERS.items():
-                    buttons = ''.join(f'<button name="provider" value="{method}">{method.title()} Sandbox</button> '
-                                      for method in app.providers)
-                    cards.append(f'<h2>{label} · €{euros(cents)}</h2><form action="/start" method="post">'
-                                 f'<input type="hidden" name="offer" value="{name}">{buttons}</form>')
-                note = '' if app.providers else '<p>Checkout disattivato: nessun pagamento disponibile.</p>'
-                return self.reply(200, note + ''.join(cards) + '<p><a href="/report">Riapri un report</a></p>')
+            p=urlsplit(self.path)
+            q=parse_qs(p.query)
+            if p.path=='/operator/intake':
+                if not op_auth or not hmac.compare_digest(self.headers.get('Authorization','').encode('latin1'),op_auth):
+                    return self.reply(404)
+                o=app.scope(q.get('order',[''])[0])
+                return self.reply(200,scope_text(o)) if o else self.reply(404)
+            if not self.allowed(): return
+            if p.path=='/prefill.js': return self.reply(200,script=True)
+            if p.path=='/':
+                note='' if app.providers else '<p>Checkout disattivato: nessun pagamento disponibile.</p>'
+                return self.reply(200,note+form()+'<p><a href="/report">Riapri un report</a></p>')
             if p.path == '/report':
                 o=self.access_order()
                 if not o:
                     return self.reply(200,'<h2>Riapri un report</h2>'+recovery_form)
-                ref='<p>Riferimento ordine: <code>'+o['id']+'</code></p>'
+                ref='<p>Riferimento ordine: <code>'+o['id']+'</code></p>'+scope_text(app.scope(o['id']))
                 if o['state']!='paid':
                     resume=''
                     if o['provider']=='paypal' and 'paypal' in app.providers and o['provider_id']:
@@ -250,17 +275,33 @@ def handler(app, operator_secret=''):
                     return self.reply(403)
                 if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
                     return self.reply(415)
-                f = {k:v[0] for k,v in parse_qs(self.read_body(4096).decode(), max_num_fields=4).items()}
+                f = {k:v[0] for k,v in parse_qs(self.read_body(4096).decode(), max_num_fields=6).items()}
                 if path == '/recover':
                     code=f.get('code','').strip()
                     if not app.report_status(code):
                         return self.reply(404,'<p>Codice di recupero non valido.</p>'+recovery_form)
                     return self.reply(303,location='/report',recover=code)
+                if path == '/review':
+                    offer=f.get('offer','')
+                    if offer not in OFFERS: return self.reply(400)
+                    try: scope=intake.validated(f)
+                    except (ValueError,TypeError):
+                        return self.reply(400,'<p>Controlla che l’indirizzo sia pubblico e compila servizio e zona.</p>'+form(f,offer))
+                    cents,label=OFFERS[offer]
+                    ticket=intake.sign(app.review_key,offer,scope)
+                    buttons=''.join(f'<button name="provider" value="{method}">{method.title()} Sandbox</button> ' for method in app.providers)
+                    payment=(f'<form action="/start" method="post"><input type="hidden" name="review" value="{ticket}">{buttons}</form>'
+                             if buttons else '<p>Pagamento disattivato.</p>')
+                    return self.reply(200,f'<h2>Stai chiedendo: {label} · €{euros(cents)}</h2>'+scope_text(scope)+payment+'<details><summary>Modifica i dati</summary>'+form(scope,offer)+'</details>')
                 if path == '/start':
-                    offer, provider = f.get('offer'), f.get('provider')
-                    if offer not in OFFERS or provider not in app.providers:
-                        return self.reply(400, '<p>Offerta o metodo di prova non disponibile.</p>')
-                    url,oid,code=app.create(provider,offer)
+                    provider=f.get('provider')
+                    if provider not in app.providers:
+                        return self.reply(400, '<p>Metodo di prova non disponibile.</p>')
+                    offer,scope,review_id=intake.checked(app.review_key,f.get('review',''))
+                    if offer not in OFFERS: return self.reply(400)
+                    try: url,oid,code=app.create(provider,offer,scope,review_id)
+                    except sqlite3.IntegrityError:
+                        return self.reply(409,'<p>Riepilogo già utilizzato. Riapri il report prima di creare un altro ordine.</p><a href="/report">Riapri il report</a>')
                     return self.reply(200, '<h2>Salva il codice prima di continuare</h2>'
                                       '<p>Con questo codice puoi recuperare il report anche se chiudi la pagina.</p>'
                                       f'<p><code id="recovery-code">{code}</code></p><p>Non condividerlo.</p>'
