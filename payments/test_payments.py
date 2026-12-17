@@ -12,7 +12,7 @@ import unittest
 from urllib.parse import parse_qs
 
 from providers import PayPal, Stripe, Upstream, signed_stripe, verified_paypal
-from server import App, handler
+from server import App, handler, sandbox_gate
 
 class StripeMock:
     def __init__(self):
@@ -81,9 +81,9 @@ class Checks(unittest.TestCase):
     def new_stripe(self):
         self.assertEqual(self.req('POST','/start','provider=stripe&offer=correzioni&amount=1')[0],303)
         oid=self.s.offer['client_reference_id'][0]
-        self.assertEqual(self.s.offer['line_items[0][price_data][unit_amount]'],['2900'])
+        self.assertEqual(self.s.offer['line_items[0][price_data][unit_amount]'],['2990'])
         self.s.result={'id':'cs_test_demo1','livemode':False,'mode':'payment','status':'complete',
-                       'payment_status':'paid','currency':'eur','amount_total':2900,'client_reference_id':oid}
+                       'payment_status':'paid','currency':'eur','amount_total':2990,'client_reference_id':oid}
         return oid
 
     def test_gate_and_amount(self):
@@ -101,7 +101,7 @@ class Checks(unittest.TestCase):
         self.s.result.update(payment_status='paid',amount_total=20)
         self.assertIn('non ancora confermato',self.req('GET',path)[2])
         self.assertEqual(self.a.find(oid)['state'],'pending')
-        self.s.result['amount_total']=2900
+        self.s.result['amount_total']=2990
         self.assertIn('confermato da Stripe',self.req('GET',path)[2])
 
     def test_stripe_webhook_replay_and_bad_signature(self):
@@ -137,10 +137,14 @@ class Checks(unittest.TestCase):
         self.req('POST','/start','provider=paypal&offer=correzioni')
         oid=self.p.ref
         self.p.approved=True
-        self.p.amount['value']='29.01'
+        self.p.amount['value']='29.91'
         self.assertEqual(self.req('POST','/paypal/confirm','order='+oid+'&token=SANDBOX123')[0],502)
         self.assertEqual(self.p.capture_keys,[])
         self.assertFalse(verified_paypal({'id':'SANDBOX123','status':'APPROVED'},self.a.find(oid)))
+
+    def test_default_does_not_enable_checkout_even_with_keys(self):
+        self.assertEqual(sandbox_gate({'STRIPE_TEST_SECRET':'sk_test_fake','PAYPAL_SANDBOX_CLIENT':'fake',
+                                       'PAYPAL_SANDBOX_SECRET':'fake'}),(None,None,''))
 
     def test_live_rejected(self):
         with self.assertRaises(ValueError):

@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from providers import PayPal, Stripe, Upstream, euros, signed_stripe, verified_paypal, verified_stripe
 
-OFFERS = {'correzioni': (2900, 'Correzioni scritte'),
+OFFERS = {'correzioni': (2990, 'Correzioni scritte'),
           'intervento': (14900, 'Una pagina e nuovo test')}
 
 class App:
@@ -138,7 +138,7 @@ def handler(app):
                                       for method in app.providers)
                     cards.append(f'<h2>{label} · €{euros(cents)}</h2><form action="/start" method="post">'
                                  f'<input type="hidden" name="offer" value="{name}">{buttons}</form>')
-                note = '' if app.providers else '<p>Checkout disattivato: credenziali di test non configurate.</p>'
+                note = '' if app.providers else '<p>Checkout disattivato: nessun pagamento disponibile.</p>'
                 return self.reply(200, note + ''.join(cards))
             if p.path == '/cancel':
                 return self.reply(200, '<p>Procedura interrotta. Il ritorno non conferma alcun pagamento.</p><a href="/">Torna al test</a>')
@@ -200,13 +200,20 @@ def handler(app):
                 return self.reply(502, '<p>Gestore non disponibile; nessun esito confermato.</p>')
     return Handler
 
+def sandbox_gate(env):
+    # Credentials alone can never enable payment controls.
+    if env.get('FT_ENABLE_SANDBOX') != '1':
+        return None, None, ''
+    key = env.get('STRIPE_TEST_SECRET','')
+    w = env.get('STRIPE_TEST_WEBHOOK','')
+    client = env.get('PAYPAL_SANDBOX_CLIENT','')
+    secret = env.get('PAYPAL_SANDBOX_SECRET','')
+    return Stripe(key) if key else None, PayPal(client,secret) if client or secret else None, w
+
 def main():
-    key = os.environ.get('STRIPE_TEST_SECRET','')
-    w = os.environ.get('STRIPE_TEST_WEBHOOK','')
-    client = os.environ.get('PAYPAL_SANDBOX_CLIENT','')
-    secret = os.environ.get('PAYPAL_SANDBOX_SECRET','')
+    stripe, paypal, webhook = sandbox_gate(os.environ)
     app = App(os.environ.get('FT_DB','sandbox.db'), os.environ.get('FT_ORIGIN','http://127.0.0.1:8098'),
-              os.environ['FT_ACCESS'], Stripe(key) if key else None, PayPal(client,secret) if client or secret else None, w)
+              os.environ['FT_ACCESS'], stripe, paypal, webhook)
     ThreadingHTTPServer((os.environ.get('FT_BIND','127.0.0.1'), 8098), handler(app)).serve_forever()
 
 if __name__ == '__main__':

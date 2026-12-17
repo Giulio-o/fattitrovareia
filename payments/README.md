@@ -1,6 +1,6 @@
 # FattiTrovareIA · pagamento di prova (staging privato)
 
-Due offerte fisse calcolate sul server: correzioni scritte €29 e intervento su una pagina con nuova prova €149. Entrambe una tantum. Questa cartella non è distribuita da GitHub Pages: manca volutamente qualsiasi bottone di acquisto pubblico. Non accetta pagamenti reali.
+Due offerte fisse calcolate sul server: correzioni scritte €29,90 e intervento su una pagina con nuova prova €149. Entrambe una tantum. Questa cartella non è distribuita da GitHub Pages: manca volutamente qualsiasi bottone di acquisto pubblico. Non accetta pagamenti reali.
 
 ## Collaudo locale
 Python 3.11+ (solo libreria standard). Eseguire `python -m unittest -v` in questa cartella. I test avviano un server HTTP locale e usano gestori simulati; nessuna richiesta autentica viene inviata ai provider.
@@ -9,7 +9,7 @@ Per avviare: `export FT_ACCESS="$(python -c 'import secrets; print(secrets.token
 
 - Stripe: `STRIPE_TEST_SECRET` (solo chiave di test); per notifiche firmate `STRIPE_TEST_WEBHOOK`, registrando il percorso HTTPS `/webhook/stripe` oppure usando l'inoltro locale di Stripe CLI in modalità test. Provare successo, rifiuto, annullamento e ripetizione del ritorno. Il ritorno non basta: viene riletto lo stato della sessione dal server Stripe. [Checkout](https://docs.stripe.com/checkout/fulfillment) · [Firma](https://docs.stripe.com/webhooks/signature)
 - PayPal: `PAYPAL_SANDBOX_CLIENT` e `PAYPAL_SANDBOX_SECRET` da un'app Sandbox, più un acquirente sandbox separato. Avviare l'ordine, approvarlo ospitato da PayPal, poi confermare nel backend di test. Verifica identificatore, importo e valuta prima della cattura e verifica l'esito completato. Provare anche annullamento e ripetizione. Non c'è ancora un webhook PayPal: se l'acquirente non torna, nessuna cattura viene avviata dal server. [Orders v2](https://developer.paypal.com/api/orders/v2)
-- Senza credenziali, i pulsanti del collaudo non compaiono. Nessun dato di carta viene raccolto; il registro SQLite contiene solo riferimenti e stati di prova, da tenere fuori da Git.
+- I pulsanti non compaiono di default neppure con credenziali presenti. Solo per un collaudo autorizzato nel backend già riservato, impostare esplicitamente `FT_ENABLE_SANDBOX=1`; senza credenziali per il singolo gestore, quel pulsante resta invisibile. Nessun dato di carta viene raccolto; il registro SQLite contiene solo riferimenti e stati di prova, da tenere fuori da Git.
 
 ## Prima di vendere
 Completare un giro end-to-end con entrambi i provider e credenziali sandbox autentiche. Poi progetto separato per attivazione live: account commerciante, riconciliazione PayPal/webhook, ricevute o fatture, gestione annulli/rimborsi, termini e privacy, dispiegamento HTTPS, controllo accessi e collegamento del sito commerciale. Non basta sostituire le chiavi: le API PayPal di produzione e le sessioni Stripe live sono intenzionalmente escluse. Nessun ordine di prova attiva servizi o invia email.
