@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="it">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Controllo gratuito di una pagina · FattiTrovareIA</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/check.js"></script>
+<main>
+<header>FattiTrovare<span>IA</span> <small>Versione di prova</small></header>
+<h1>Controlla gratis una pagina del tuo sito</h1>
+<p>Incolla l’indirizzo pubblico di una pagina. Se troviamo un ostacolo verificabile, ne mostriamo uno: dove si vede e cosa fare.</p>
+<form id="check">
+<label for="site">Indirizzo della pagina</label>
+<input id="site" name="site" type="text" inputmode="url" autocomplete="url" maxlength="500" required placeholder="https://esempio.it/il-tuo-servizio">
+<button>Controlla la pagina</button>
+</form>
+<p id="status" role="status"></p>
+<section id="result" hidden aria-labelledby="out-title">
+<h2 id="out-title"></h2>
+<p id="out-url"></p>
+<p id="out-proof"></p>
+<p id="out-next"></p>
+</section>
+<aside>
+<h2>Vuoi verificare se Google ti cita?</h2>
+<p>È una prova diversa. Questo controllo legge l’HTML iniziale; non dice se la pagina è nell’indice di Google o nelle risposte dell’IA.</p>
+<a href="https://giulio-o.github.io/fattitrovareia/#test">Apri il test guidato Google AI Overview</a>
+</aside>
+</main>
+</html>
