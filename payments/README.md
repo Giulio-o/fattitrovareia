@@ -13,3 +13,8 @@ Per avviare: `export FT_ACCESS="$(python -c 'import secrets; print(secrets.token
 
 ## Prima di vendere
 Completare un giro end-to-end con entrambi i provider e credenziali sandbox autentiche. Poi progetto separato per attivazione live: account commerciante, riconciliazione PayPal/webhook, ricevute o fatture, gestione annulli/rimborsi, termini e privacy, dispiegamento HTTPS, controllo accessi e collegamento del sito commerciale. Non basta sostituire le chiavi: le API PayPal di produzione e le sessioni Stripe live sono intenzionalmente escluse. Nessun ordine di prova attiva servizi o invia email.
+
+## Consegna del report di prova
+1. Avvia il checkout nell'ambiente privato. La schermata mostra un codice di recupero generato sul server; il database ne conserva solo l'impronta. Salva il codice prima di uscire e non condividerlo. Al ritorno, `/report` usa il cookie privato; senza il cookie, inserisci il codice nella pagina. Non serve un'email.
+2. «Pagamento non confermato» è distinto da «Report in preparazione». La conferma verificata crea un solo record report, nella stessa transazione dell'ordine: ripetere l'evento o ricaricare non crea un secondo report.
+3. Il report si prepara ancora manualmente. L'operatore, su staging, invia JSON `{"order":"riferimento ordine","report":"testo del report"}` a `POST /operator/report`, con un segreto separato `FT_REPORT_ACCESS` (Bearer). Senza configurarlo il percorso non è disponibile. Non può consegnare un ordine non pagato né sovrascrivere un report già pronto; ripetere lo stesso invio è innocuo. L'utente rivede il report nel suo spazio privato. Solo testi dimostrativi, niente dati di clienti reali nello staging.
